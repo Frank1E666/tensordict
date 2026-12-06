@@ -1,0 +1,138 @@
+name: Focused bug validation
+on:
+  push:
+    branches: [ci/48h-bug-validation]
+permissions:
+  contents: read
+env:
+  BASE_SHA: 74a8cd2b155e728ef3a699c06f51a11fc481227f
+  PYTHONPATH: test
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        torch: ['2.11.0', '2.15.0']
+        issue: ['3561', '3743']
+        include:
+          - issue: '3561'
+            sha: 0f7d2e3d01a0d357398e5ab011592196b3e2279a
+            production: tensordict/_lazy.py
+            regression: test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_ragged_update_at_keeps_ragged_dim
+          - issue: '3743'
+            sha: 8b4a6297228222effe84baf810a81246006367c8
+            production: tensordict/nn/params.py
+            regression: test/nn/test_nn.py::TestTensorDictParams::test_persistent_inplace
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install CPU test environment
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[tests,h5,zarr]' 'pytest<9.2' expecttest pytest-timeout
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/head.txt
+          test "$(git rev-parse HEAD)" = '${{ matrix.sha }}'
+          python -m pip freeze > evidence/environment.txt
+      - name: Prove the regression against unchanged production code
+        env:
+          PRODUCTION_FILE: ${{ matrix.production }}
+          REGRESSION_NODE: ${{ matrix.regression }}
+          ISSUE: ${{ matrix.issue }}
+        run: |
+          cp "$PRODUCTION_FILE" /tmp/candidate-production.py
+          trap 'cp /tmp/candidate-production.py "$PRODUCTION_FILE"' EXIT
+          git show "$BASE_SHA:$PRODUCTION_FILE" > "$PRODUCTION_FILE"
+          set +e
+          python -m pytest "$REGRESSION_NODE" -q --tb=short --timeout=120 --junitxml=evidence/baseline.xml > evidence/baseline.log 2>&1
+          status=$?
+          set -e
+          tail -n 12 evidence/baseline.log
+          test "$status" -eq 1
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          root = ET.parse('evidence/baseline.xml').getroot()
+          tests = list(root.iter('testcase'))
+          failures = list(root.iter('failure'))
+          errors = list(root.iter('error'))
+          skips = list(root.iter('skipped'))
+          print({'issue': os.environ['ISSUE'], 'tests': len(tests), 'failures': len(failures), 'errors': len(errors), 'skips': len(skips)})
+          assert not errors and not skips and failures
+          if os.environ['ISSUE'] == '3561':
+              assert len(tests) == 42 and len(failures) == 28
+              assert all('expanded size of the tensor' in f.get('message', '') for f in failures)
+          else:
+              assert len(tests) == 72
+          PY
+      - name: Validate the fix and nearby regression coverage
+        if: always() && steps.checkout.outcome != 'failure'
+        env:
+          ISSUE: ${{ matrix.issue }}
+        run: |
+          if [ "$ISSUE" = 3561 ]; then
+            python -m pytest test/tensordict/test_lazy.py -k 'update_at or set_at' -q --tb=short --timeout=120 --junitxml=evidence/candidate.xml
+          else
+            python -m pytest test/nn/test_nn.py::TestTensorDictParams -q --tb=short --timeout=120 --junitxml=evidence/candidate.xml
+          fi
+      - name: Check compiled boundary or container hooks
+        if: always()
+        env:
+          ISSUE: ${{ matrix.issue }}
+        run: |
+          if [ "$ISSUE" = 3561 ]; then
+            python -m pytest test/compile/test_compile.py -k 'lazy_update_at_tensorclass_compile_boundary or lazy_write_at' -q --tb=short --timeout=180 --junitxml=evidence/compatibility.xml
+          else
+            python -m pytest test/tensordict/test_conformance.py::TestOneImplementation -q --tb=short --timeout=120 --junitxml=evidence/compatibility.xml
+          fi
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue-${{ matrix.issue }}-torch-${{ matrix.torch }}
+          path: evidence/
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - issue: '3561'
+            sha: 0f7d2e3d01a0d357398e5ab011592196b3e2279a
+            files: tensordict/_lazy.py test/tensordict/test_lazy.py test/compile/test_compile.py
+          - issue: '3743'
+            sha: 8b4a6297228222effe84baf810a81246006367c8
+            files: tensordict/nn/params.py test/nn/test_nn.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pre-commit
+      - name: Run repository hooks
+        run: pre-commit run --files ${{ matrix.files }}
+      - name: Capture formatter changes
+        if: always()
+        run: |
+          mkdir -p evidence
+          git diff > evidence/format.patch
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-${{ matrix.issue }}
+          path: evidence/
