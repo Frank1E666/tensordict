@@ -9,6 +9,9 @@ env:
   PYTHONPATH: test
   OMP_NUM_THREADS: '1'
   MKL_NUM_THREADS: '1'
+  TD_GET_DEFAULTS_TO_NONE: '1'
+  LIST_TO_STACK: '1'
+  TD_CHECK_INVARIANTS: '1'
 jobs:
   regression:
     runs-on: ubuntu-latest
@@ -20,18 +23,18 @@ jobs:
         issue: ['3561', '3743']
         include:
           - issue: '3561'
-            sha: 0f7d2e3d01a0d357398e5ab011592196b3e2279a
+            sha: a4544fa817270c89b9127d7c3b992f0781b7ec7a
             production: tensordict/_lazy.py
             regression: test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_ragged_update_at_keeps_ragged_dim
           - issue: '3743'
-            sha: 8b4a6297228222effe84baf810a81246006367c8
+            sha: 0e3737f2586ec9507ac6e35ef5af209f285b74e5
             production: tensordict/nn/params.py
             regression: test/nn/test_nn.py::TestTensorDictParams::test_persistent_inplace
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.sha }}
-          fetch-depth: 0
+          fetch-depth: 10
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -77,7 +80,7 @@ jobs:
               assert len(tests) == 72
           PY
       - name: Validate the fix and nearby regression coverage
-        if: always() && steps.checkout.outcome != 'failure'
+        if: always()
         env:
           ISSUE: ${{ matrix.issue }}
         run: |
@@ -95,6 +98,7 @@ jobs:
             python -m pytest test/compile/test_compile.py -k 'lazy_update_at_tensorclass_compile_boundary or lazy_write_at' -q --tb=short --timeout=180 --junitxml=evidence/compatibility.xml
           else
             python -m pytest test/tensordict/test_conformance.py::TestOneImplementation -q --tb=short --timeout=120 --junitxml=evidence/compatibility.xml
+            python -m pytest test/compile/test_compile.py -k test_tdparams_inplace_data -q --tb=short --timeout=180 --junitxml=evidence/compile.xml
           fi
           git diff --exit-code
       - uses: actions/upload-artifact@v4
@@ -110,11 +114,11 @@ jobs:
       matrix:
         include:
           - issue: '3561'
-            sha: 0f7d2e3d01a0d357398e5ab011592196b3e2279a
+            sha: a4544fa817270c89b9127d7c3b992f0781b7ec7a
             files: tensordict/_lazy.py test/tensordict/test_lazy.py test/compile/test_compile.py
           - issue: '3743'
-            sha: 8b4a6297228222effe84baf810a81246006367c8
-            files: tensordict/nn/params.py test/nn/test_nn.py
+            sha: 0e3737f2586ec9507ac6e35ef5af209f285b74e5
+            files: tensordict/nn/params.py test/nn/test_nn.py test/compile/test_compile.py
     steps:
       - uses: actions/checkout@v4
         with:
